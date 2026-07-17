@@ -24,7 +24,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <malloc.h>
+#else
 #include <unistd.h>
+#endif
 #include <limits.h>
 
 static const CvvdpSimdDispatch* g_cvvdp_dispatch = NULL;
@@ -123,9 +128,29 @@ static void* cvvdp_thread_pool_worker(void* arg) {
 }
 
 static unsigned get_threadcnt(const unsigned threads) {
+#ifdef _WIN32
+    long count = threads ? 0 : (long)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
     long count = threads ? 0 : sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     unsigned requested = threads ? threads : (count > 0 ? (unsigned)count : 1);
     return requested > CVVDP_MAX_THREADS ? CVVDP_MAX_THREADS : requested;
+}
+
+static CvvdpThreadPool* cvvdp_thread_pool_alloc(void) {
+#ifdef _WIN32
+    return (CvvdpThreadPool*)_aligned_malloc(sizeof(CvvdpThreadPool), _Alignof(CvvdpThreadPool));
+#else
+    return (CvvdpThreadPool*)aligned_alloc(_Alignof(CvvdpThreadPool), sizeof(CvvdpThreadPool));
+#endif
+}
+
+static void cvvdp_thread_pool_free(CvvdpThreadPool* const pool) {
+#ifdef _WIN32
+    _aligned_free(pool);
+#else
+    free(pool);
+#endif
 }
 
 static void cvvdp_thread_pool_destroy(CvvdpThreadPool* const pool) {
@@ -138,21 +163,21 @@ static void cvvdp_thread_pool_destroy(CvvdpThreadPool* const pool) {
     pthread_mutex_destroy(&pool->mutex);
     pthread_cond_destroy(&pool->work_cond);
     pthread_cond_destroy(&pool->done_cond);
-    free(pool);
+    cvvdp_thread_pool_free(pool);
 }
 
 static CvvdpThreadPool* cvvdp_thread_pool_create(const unsigned total_threads) {
     if (total_threads <= 1) return NULL;
-    CvvdpThreadPool* const pool = aligned_alloc(_Alignof(CvvdpThreadPool), sizeof(CvvdpThreadPool));
+    CvvdpThreadPool* const pool = cvvdp_thread_pool_alloc();
     if (!pool) return NULL;
     const int want = (int)total_threads - 1;
     atomic_init(&pool->next_index, 0); atomic_init(&pool->generation, 0);
     atomic_init(&pool->remaining, 0);  atomic_init(&pool->sleeping_workers, 0);
     atomic_init(&pool->main_sleeping, false); atomic_init(&pool->stop, false);
 
-    if (pthread_mutex_init(&pool->mutex, NULL) != 0) { free(pool); return NULL; }
-    if (pthread_cond_init(&pool->work_cond, NULL) != 0) { pthread_mutex_destroy(&pool->mutex); free(pool); return NULL; }
-    if (pthread_cond_init(&pool->done_cond, NULL) != 0) { pthread_cond_destroy(&pool->work_cond); pthread_mutex_destroy(&pool->mutex); free(pool); return NULL; }
+    if (pthread_mutex_init(&pool->mutex, NULL) != 0) { cvvdp_thread_pool_free(pool); return NULL; }
+    if (pthread_cond_init(&pool->work_cond, NULL) != 0) { pthread_mutex_destroy(&pool->mutex); cvvdp_thread_pool_free(pool); return NULL; }
+    if (pthread_cond_init(&pool->done_cond, NULL) != 0) { pthread_cond_destroy(&pool->work_cond); pthread_mutex_destroy(&pool->mutex); cvvdp_thread_pool_free(pool); return NULL; }
 
     for (int i = 0; i < want; i++) {
         pool->worker_args[i] = (CvvdpWorkerArg){ pool, i + 1 };
